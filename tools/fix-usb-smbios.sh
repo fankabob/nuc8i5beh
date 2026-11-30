@@ -12,7 +12,9 @@
 #   sudo ./tools/fix-usb-smbios.sh -n           # 只看会改什么
 #   sudo ./tools/fix-usb-smbios.sh -i disk0s1 -u disk6s1
 #
-# 只改四个字段: SystemSerialNumber / MLB / SystemUUID / ROM
+# 改四码: SystemSerialNumber / MLB / SystemUUID / ROM
+# 另设 U 盘专用引导开关: ShowPicker=true / Timeout=5（内置盘是 false/0 直进系统，
+# 安装盘必须看得见选择器，否则按 F10 选 U 盘后会直接跳默认条目）
 # 顺带清理 U 盘上不该存在的 config*.plist 备份文件。
 
 set -euo pipefail
@@ -170,26 +172,39 @@ for i in "${!KEYS[@]}"; do
 done
 echo "  复核: 四个字段等于真机值 ✓"
 
-# 与内置盘对比：除这三个字串字段外不应有其他差异
+# 与内置盘对比：三码 4 行 + 已清理的死条目属预期差异；
+# 其余差异说明内置盘落后于仓库，需要 sudo tools/sync-to-efi.sh
 EXTRA="$(diff <(plutil -convert xml1 -o - "$INT_CFG") \
               <(plutil -convert xml1 -o - "$TMP") 2>/dev/null | grep -c '^[<>]' || true)"
-echo "  与内置盘相比: ${EXTRA} 行差异（三码字段的差异属正常）"
+echo "  与内置盘相比: ${EXTRA} 行差异（三码 + 已清理条目属预期）"
 
 # ---- 4. 写入 U 盘 ----
 step 4 "写入 U 盘"
 
+# U 盘专用引导开关：内置盘是 ShowPicker=false / Timeout=0（开机直进系统），
+# 安装盘照抄这个值会导致「按 F10 选 U 盘后看不到菜单」。只改 U 盘侧。
+BOOT_KEYS=(Misc.Boot.ShowPicker Misc.Boot.Timeout)
+BOOT_FLAGS=(-bool -integer)
+BOOT_VALS=(true 5)
+
 if [ "$DRY_RUN" = 1 ]; then
-  echo "  [dry-run] 未写入。"
+  echo "  [dry-run] 未写入。将设置 SMBIOS 四码 + ShowPicker=true / Timeout=5"
   exit 0
 fi
 
 if [ "$NEED_WRITE" = 1 ]; then
   cp "$TMP" "$USB_CFG" || die "写入 U 盘 config.plist 失败"
-  sync
   echo "  已写入 $USB_CFG"
 else
-  echo "  跳过 config.plist（已一致）"
+  echo "  SMBIOS 四码已一致，跳过重写"
 fi
+
+for i in "${!BOOT_KEYS[@]}"; do
+  plutil -replace "${BOOT_KEYS[$i]}" "${BOOT_FLAGS[$i]}" "${BOOT_VALS[$i]}" "$USB_CFG" >/dev/null \
+    || die "设置 ${BOOT_KEYS[$i]} 失败"
+done
+echo "  引导器: ShowPicker=$(read_key "$USB_CFG" Misc.Boot.ShowPicker) / Timeout=$(read_key "$USB_CFG" Misc.Boot.Timeout) 秒"
+sync
 
 # ---- 5. 清理多余文件 ----
 step 5 "清理 U 盘上的配置备份 / 补齐变体配置"
@@ -242,6 +257,22 @@ if [ "$FAIL" = 0 ]; then
   echo "完成。U 盘启动时会以本机身份出现（序列号与内置盘一致）。"
 else
   die "复核未通过"
+fi
+
+# 引导开关与 Wi-Fi 状态（仅报告，不改动）
+echo
+echo "引导开关: ShowPicker=$(read_key "$USB_CFG" Misc.Boot.ShowPicker) / Timeout=$(read_key "$USB_CFG" Misc.Boot.Timeout) 秒"
+WIFI_ON="$(plutil -convert xml1 -o - "$USB_CFG" 2>/dev/null | awk '
+  /<key>BundlePath<\/key>/ { getline; gsub(/.*<string>|<.string>.*/, ""); path=$0 }
+  /<key>Enabled<\/key>/ {
+    getline
+    if (path ~ /AirportBrcmFixup|IOSkywalkFamily|IO80211FamilyLegacy/ && $0 ~ /true/) print path
+    path = ""
+  }')"
+if [ -z "$WIFI_ON" ]; then
+  echo "Wi-Fi 驱动: 全部关闭（装机不依赖网络；装完按需在仓库侧开启）"
+else
+  echo "Wi-Fi 驱动: 有启用项 → $(echo "$WIFI_ON" | tr '\n' ' ')"
 fi
 
 if [ "$OWN_USB" = 1 ]; then

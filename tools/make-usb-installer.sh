@@ -195,6 +195,15 @@ sudo cp -R "$EFI_SRC" "$EFI_MP/EFI"
 # config-双系统/Intel网卡*.plist 保留 —— 内置盘上也有，保持一致。
 sudo rm -f "$EFI_MP"/EFI/OC/config.plist.bak.* 2>/dev/null || true
 
+# U 盘专用引导开关：内置盘 ShowPicker=false / Timeout=0（开机直进系统），
+# 照抄到安装盘会导致选 U 盘后看不到菜单。这里只改 U 盘侧。
+USBCFG="$EFI_MP/EFI/OC/config.plist"
+sudo plutil -replace Misc.Boot.ShowPicker -bool true "$USBCFG" \
+  || die "设置 ShowPicker 失败"
+sudo plutil -replace Misc.Boot.Timeout -integer 5 "$USBCFG" \
+  || die "设置 Timeout 失败"
+info "引导器: ShowPicker=true / Timeout=5 秒（仅 U 盘）"
+
 # 注意: 此时 config.plist 里是仓库那套"公开三码"，不是本机身份。
 # 首次引导前需执行: sudo tools/fix-usb-smbios.sh
 
