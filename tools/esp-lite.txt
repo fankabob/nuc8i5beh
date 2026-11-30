@@ -1,0 +1,34 @@
+# esp-lite.txt — 「只在仓库留档、不推送到 EFI 分区」的路径清单
+#
+# 背景: ESP 只有 197MiB，而仓库要做完整存档。清单里的东西放在仓库即可，
+#       同步时不推送、比对时不算差异，分区保持精简。
+#
+# 语法:
+#   每行一个路径，相对 EFI/ 目录；# 之后为注释。
+#   以 /* 结尾表示「整个目录」，否则按精确路径匹配。
+#
+# 三条硬约束（改这个文件前先读）:
+#   1. 只豁免「仓库有、分区没有」这一种情况。分区上多出来的东西照样会报。
+#   2. 若某个 Kernel.Add 条目指向清单内的 kext，仅当它 Enabled=false 时才豁免。
+#      一旦有人把它启用，比对会立刻报差异 —— 避免「启用了却不存在」被藏起来。
+#   3. 同步脚本会在推送后按本清单剪枝，所以跑一次 sync 也不会让分区重新变胖。
+#
+# 不要往这里加 IOSkywalkFamily / IO80211FamilyLegacy：那是本机 BCM4360
+# （pci14e4,43a0）恢复 Wi-Fi 的唯一依赖，必须留在分区上。
+
+# ---- OpenCore 完全不读的文档与备用配置 ----
+# 备用配置内含上游（itxh, 2024-10-22）的旧三码，本就不该出现在引导分区。
+readme.md
+OC/config-intel网卡.plist
+OC/config-双系统.plist
+OC/config-双系统-intel网卡.plist
+OC/config.plist.bak.*
+
+# ---- 本机无对应硬件 / 原生免驱，全部 Enabled=false 的空转包 ----
+# AirportBrcmFixup : 走 legacy 三件套时不需要，博通卡不需要这层修正
+# BlueToolFixup    : 蓝牙是原厂 BCM20702，原生免驱
+# RealtekCardReader(Friend) : NUC8i5BEH 没有这颗读卡器
+OC/Kexts/AirportBrcmFixup.kext/*
+OC/Kexts/BlueToolFixup.kext/*
+OC/Kexts/RealtekCardReader.kext/*
+OC/Kexts/RealtekCardReaderFriend.kext/*

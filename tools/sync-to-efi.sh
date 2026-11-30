@@ -46,6 +46,11 @@ PROTECTED=(
   "PlatformInfo.Generic.ROM|data"
 )
 
+# 精简清单: 只留在仓库、不推送到分区的路径（见 tools/esp-lite.txt）
+LITE_FILE="$REPO_ROOT/tools/esp-lite.txt"
+LITE_EXACTS=()
+LITE_PREFIXES=()
+
 DRY_RUN=0
 ASSUME_YES=0
 MODE=""
@@ -80,6 +85,88 @@ count_files() {
 
 read_key() { plutil -extract "$2" raw -o - "$1" 2>/dev/null; }
 
+# ---------------------------------------------------------------- 精简清单
+#
+# tools/esp-lite.txt 列出「仓库留档、分区不放」的路径（readme、备用 config、
+# 无对应硬件的 kext 等）。三件事都依赖它:
+#   - sync_dir / do_diff / finish 不把这些路径当成差异或缺失
+#   - 推送后按清单剪枝，保证跑一次 sync 不会让分区重新变胖
+#
+# 注意 bash 3.2 的行为: 空数组展开 "$arr[@]" 在 set -u 下会报 unbound variable，
+# 所以下面统一用 ${arr[@]+"${arr[@]}"} 这种保护写法，勿简化。
+
+load_lite() {
+  LITE_EXACTS=()
+  LITE_PREFIXES=()
+  [ -f "$LITE_FILE" ] || return 0
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -z "$line" ] && continue
+    case "$line" in
+      *'*') LITE_PREFIXES[${#LITE_PREFIXES[@]}]="${line%\*}" ;;
+      *)    LITE_EXACTS[${#LITE_EXACTS[@]}]="$line" ;;
+    esac
+  done < "$LITE_FILE"
+}
+
+# $1 = 相对 EFI/ 的路径
+is_lite() {
+  local p="$1" x
+  for x in ${LITE_EXACTS[@]+"${LITE_EXACTS[@]}"}; do
+    [ "$p" = "$x" ] && return 0
+  done
+  for x in ${LITE_PREFIXES[@]+"${LITE_PREFIXES[@]}"}; do
+    case "$p" in "$x"*) return 0 ;; esac
+  done
+  return 1
+}
+
+# $1 = 仓库侧目录, $2 = 相对 EFI/ 的前缀；输出该目录下命中清单的文件数
+count_lite() {
+  local root="$1" rel="$2" f n=0
+  while IFS= read -r f; do
+    is_lite "$rel/$f" && n=$((n + 1))
+  done < <(cd "$root" && find . -type f ! -name '._*' ! -name '.DS_Store' | sed 's|^\./||' 2>/dev/null)
+  printf '%s' "$n"
+}
+
+# 按清单剪掉目标侧已推送过去的留档项
+# $1 = 目标侧目录, $2 = 相对 EFI/ 的前缀
+prune_lite() {
+  local dst="$1" rel="$2" x sub
+  for x in ${LITE_EXACTS[@]+"${LITE_EXACTS[@]}"}; do
+    case "$x" in
+      "$rel"/*) sub="${x#"$rel"/}"; [ -f "$dst/$sub" ] && rm -f "$dst/$sub" ;;
+    esac
+  done
+  for x in ${LITE_PREFIXES[@]+"${LITE_PREFIXES[@]}"}; do
+    case "$x" in
+      "$rel"/*)
+        sub="${x#"$rel"/}"; sub="${sub%/}"
+        [ -n "$sub" ] && [ -d "$dst/$sub" ] && rm -rf "$dst/$sub"
+        ;;
+    esac
+  done
+  return 0
+}
+
+# 生成 diff -x 参数（按 basename 排除），供 do_diff / finish 复用
+EXCL_ARGS=()
+build_excl() {
+  EXCL_ARGS=()
+  local x b
+  for x in ${LITE_EXACTS[@]+"${LITE_EXACTS[@]}"} ${LITE_PREFIXES[@]+"${LITE_PREFIXES[@]}"}; do
+    b="${x%/}"; b="${b##*/}"
+    [ -n "$b" ] || continue
+    # 目录型前缀（以 / 结尾）用 dir 名排除；名字型前缀（config.plist.bak.）补 * 当通配
+    case "$x" in *'/') ;; *) b="${b}*" ;; esac
+    EXCL_ARGS[${#EXCL_ARGS[@]}]="-x"
+    EXCL_ARGS[${#EXCL_ARGS[@]}]="$b"
+  done
+}
+
 # ---------------------------------------------------------------- 前置检查
 
 preflight() {
@@ -100,7 +187,8 @@ preflight() {
 do_diff() {
   step "两侧差异（已排除 ._* 与 .DS_Store）"
   local out
-  out="$(diff -r -q -x '._*' -x '.DS_Store' "$REPO_EFI" "$TARGET_EFI" 2>&1)"
+  out="$(diff -r -q -x '._*' -x '.DS_Store' \
+           ${EXCL_ARGS[@]+"${EXCL_ARGS[@]}"} "$REPO_EFI" "$TARGET_EFI" 2>&1)"
   if [ -z "$out" ]; then
     echo "  两侧完全一致 ✓"
     return 0
@@ -115,6 +203,7 @@ do_diff() {
   done
   echo
   echo "  （[仅分区有] 的 APPLE/UPDATERS/* 是 macOS 自己写入的固件更新器，属正常）"
+  echo "  （已按 tools/esp-lite.txt 忽略 $((${#LITE_EXACTS[@]} + ${#LITE_PREFIXES[@]})) 条「仅仓库留档」路径）"
 }
 
 # ---------------------------------------------------------------- 备份
@@ -141,6 +230,39 @@ make_backup() {
 }
 
 # ---------------------------------------------------------------- 同步 config.plist
+
+# 精简清单内的 kext 文件不推送，所以分区 config 里对应的条目也不能留 ——
+# 留着就是悬空引用，OpenCore 会为它打 warning（DEBUG 日志里很容易被误读成故障）。
+# 只剔 Enabled=false 的；若有人把清单内的 kext 启用了，保留条目但大声告警。
+prune_config_lite() {
+  local cfg="$1" lite_pre="" x
+  for x in ${LITE_PREFIXES[@]+"${LITE_PREFIXES[@]}"}; do lite_pre="${lite_pre}${x}|"; done
+  [ -n "$lite_pre" ] || return 0
+  python3 - "$cfg" "$lite_pre" <<'PY'
+import sys, plistlib
+cfg, lite = sys.argv[1], sys.argv[2]
+pre = [x for x in lite.split('|') if x]
+d = plistlib.load(open(cfg, 'rb'))
+add = d.get('Kernel', {}).get('Add')
+if not isinstance(add, list) or not pre:
+    sys.exit(0)
+kept, warn = [], []
+for e in add:
+    rel = 'OC/Kexts/' + str(e.get('BundlePath', '')) + '/'
+    if any(rel.startswith(p) for p in pre):
+        if not e.get('Enabled'):
+            continue
+        warn.append(e.get('BundlePath', ''))
+    kept.append(e)
+if len(kept) != len(add):
+    d['Kernel']['Add'] = kept
+    plistlib.dump(d, open(cfg, 'wb'), fmt=plistlib.FMT_XML, sort_keys=False)
+    print("    Kernel.Add: %d -> %d 条（剔除精简清单内的 %d 条禁用项）"
+          % (len(add), len(kept), len(add) - len(kept)))
+for w in warn:
+    print("    警告: %s 在精简清单内却被启用 —— 它的文件不会推送到分区，请二选一" % w)
+PY
+}
 
 sync_config() {
   local src="$REPO_EFI/OC/config.plist"
@@ -174,6 +296,8 @@ sync_config() {
       || die "复核失败: $key 未被正确保留"
   done
   echo "  复核: 四个字段已确认等于分区值 ✓"
+
+  prune_config_lite "$tmp"
 
   # 展示除三码外还有哪些差异会被带过去
   local extra
@@ -209,22 +333,33 @@ sync_dir() {
   local n; n="$(count_files "$src")"
   [ "$n" -gt 0 ] || die "源目录内没有任何文件，拒绝同步: $rel"
 
+  local lite_n; lite_n="$(count_lite "$src" "$rel")"
+
   if [ "$DRY_RUN" = 1 ]; then
     local cur; cur=$([ -d "$dst" ] && count_files "$dst" || echo 0)
-    echo "  [dry-run] 将用仓库的 $n 个文件替换分区现有的 $cur 个"
+    if [ "$lite_n" -gt 0 ]; then
+      echo "  [dry-run] 将用仓库的 $((n - lite_n)) 个文件替换分区现有的 $cur 个（另有 $lite_n 个按 esp-lite.txt 留档不推）"
+    else
+      echo "  [dry-run] 将用仓库的 $n 个文件替换分区现有的 $cur 个"
+    fi
     return 0
   fi
 
   [ -d "$dst" ] && rm -rf "$dst"
   mkdir -p "$dst" || die "创建目标目录失败: $dst"
   cp -R "$src"/. "$dst"/ || die "复制失败: $rel"
+  prune_lite "$dst" "$rel"
   sync
 
-  local m; m="$(count_files "$dst")"
-  if [ "$n" = "$m" ]; then
-    printf '  %d 个文件已同步 ✓\n' "$m"
+  local m want; m="$(count_files "$dst")"; want=$((n - lite_n))
+  if [ "$m" = "$want" ]; then
+    if [ "$lite_n" -gt 0 ]; then
+      printf '  %d 个文件已同步 ✓（按 esp-lite.txt 跳过 %d 个仓库留档项）\n' "$m" "$lite_n"
+    else
+      printf '  %d 个文件已同步 ✓\n' "$m"
+    fi
   else
-    printf '  文件数不一致: 源 %d / 目标 %d ✗\n' "$n" "$m"
+    printf '  文件数不一致: 预期 %d（源 %d − 留档 %d） / 目标 %d ✗\n' "$want" "$n" "$lite_n" "$m"
     RC=1
   fi
 }
@@ -239,7 +374,7 @@ sync_dir() {
 #   所以 OC/ 下的直属文件必须单独同步。
 #
 #   config*.plist 不在这里处理：config.plist 由 sync_config 负责（三码受保护），
-#   另外几份备用 config 属上游存档，不参与自动同步。
+#   另外几份备用 config 属上游存档，列在 tools/esp-lite.txt 里，不参与自动同步。
 
 sync_oc_root_files() {
   step "同步 OC/ 下的直属文件（OpenCore.efi 等）"
@@ -250,6 +385,8 @@ sync_oc_root_files() {
     case "$name" in
       config*.plist) continue ;;
     esac
+    # 精简清单里的文件（如 readme.md）只留仓库，不推送
+    is_lite "OC/$name" && continue
 
     if [ "$DRY_RUN" = 1 ]; then
       if cmp -s "$f" "$TARGET_EFI/OC/$name" 2>/dev/null; then
@@ -283,6 +420,29 @@ clean_metadata() {
   return 0
 }
 
+# 根级 / OC 级的精确路径留档项（readme.md、config.plist.bak.* 等）如果之前被
+# 手工放到分区上了，`all` 模式里顺手清掉 —— 否则它们会一直躺在 ESP 上占地方，
+# 又因为清单豁免而不被 diff 报出来。
+prune_lite_exacts() {
+  local x n=0 d b f
+  for x in ${LITE_EXACTS[@]+"${LITE_EXACTS[@]}"}; do
+    if [ -f "$TARGET_EFI/$x" ]; then
+      rm -f "$TARGET_EFI/$x" && printf '  清理留档项: %s\n' "$x" && n=$((n + 1))
+    fi
+  done
+  # 名字型前缀（config.plist.bak. 之类）：在父目录里按前缀删除。
+  # 目录型前缀（以 / 结尾）交给 sync_dir 里的 prune_lite 处理，这里跳过。
+  for x in ${LITE_PREFIXES[@]+"${LITE_PREFIXES[@]}"}; do
+    case "$x" in *'/') continue ;; esac
+    d="${x%/*}"; b="${x##*/}"
+    for f in "$TARGET_EFI/$d/$b"*; do
+      [ -f "$f" ] || continue
+      rm -f "$f" && printf '  清理留档项: %s/%s\n' "$d" "${f##*/}" && n=$((n + 1))
+    done
+  done
+  printf '  共清理 %d 个留档项\n' "$n"
+}
+
 finish() {
   step "最终校验"
   if [ -f "$TARGET_EFI/OC/config.plist" ]; then
@@ -310,11 +470,10 @@ finish() {
   # ---- 端到端核验: 除 APPLE/ 外，分区必须与仓库逐文件一致 ----
   # 这一步能兜住「只同步了一半」的情况（例如漏掉 OC/OpenCore.efi）。
   local d leftover
-  d="$({ diff -r -q -x '._*' -x '.DS_Store' "$REPO_EFI/BOOT" "$TARGET_EFI/BOOT"
+  d="$({ diff -r -q -x '._*' -x '.DS_Store' \
+              ${EXCL_ARGS[@]+"${EXCL_ARGS[@]}"} "$REPO_EFI/BOOT" "$TARGET_EFI/BOOT"
          diff -r -q -x '._*' -x '.DS_Store' -x 'APPLE' \
-              -x 'config-intel网卡.plist' -x 'config-双系统.plist' \
-              -x 'config-双系统-intel网卡.plist' \
-              "$REPO_EFI/OC" "$TARGET_EFI/OC"; } 2>&1)"
+              ${EXCL_ARGS[@]+"${EXCL_ARGS[@]}"} "$REPO_EFI/OC" "$TARGET_EFI/OC"; } 2>&1)"
   # config.plist 两侧三码不同属预期，单独排除
   leftover="$(printf '%s\n' "$d" | grep -v 'config\.plist' | grep -v '^[[:space:]]*$')"
   if [ -n "$leftover" ]; then
@@ -352,6 +511,9 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$MODE" ] || { usage; exit 1; }
+
+load_lite
+build_excl
 
 preflight
 
@@ -402,6 +564,8 @@ done
 
 if [ "$MODE" = "all" ]; then
   sync_oc_root_files
+  step "清理分区上的留档项（esp-lite.txt）"
+  prune_lite_exacts
 fi
 
 if [ "$MODE" = "config" ] || [ "$MODE" = "all" ]; then

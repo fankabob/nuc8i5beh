@@ -26,6 +26,9 @@
 #                                         U 盘可换 DEBUG 构建，哈希归一
 #     内置盘不享受这些豁免：仓库与内置盘必须逐字节一致。
 #   - 四个三码单独出一张对照表，用来确认 U 盘是否带了真机身份
+#   - tools/esp-lite.txt 列出的路径（readme、备用 config、无对应硬件的 kext）
+#     只在仓库留档，不计入比对；其中 Kernel.Add 条目仅当 Enabled=false 才豁免，
+#     一旦被启用就会立刻报差异，避免「启用了却不存在」被藏起来
 #   - 忽略 FAT32 上由 macOS 自动生成的元数据:
 #       ._* / .DS_Store / .Spotlight-V100 / .fseventsd / .Trashes
 #
@@ -38,6 +41,41 @@ DEFAULT_REPO="$REPO_DIR/EFI"
 INTERNAL_DEV="${INTERNAL_DEV-}"
 USB_DEV="${USB_DEV-}"
 SMB_KEYS=(SystemSerialNumber MLB SystemUUID ROM)
+
+# ---- 精简清单：只在仓库留档、不进 ESP 的路径（见 tools/esp-lite.txt）----
+# 这些路径不参与比对，否则每次都会把「仓库有、分区没有」报成异常。
+# 但只豁免「不存在」：分区上多出来的别的东西照样会报。
+LITE_FILE="$REPO_DIR/tools/esp-lite.txt"
+LITE_EXACTS=()
+LITE_PREFIXES=()
+typeset -A LITE_N
+LITE_N=()
+
+load_lite() {
+  [[ -f "$LITE_FILE" ]] || return 0
+  local line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${${line##[[:space:]]#}%%[[:space:]]#}"
+    [[ -z "$line" ]] && continue
+    case "$line" in
+      *'*') LITE_PREFIXES+=("${line%\*}") ;;
+      *)    LITE_EXACTS+=("$line") ;;
+    esac
+  done < "$LITE_FILE"
+}
+
+# $1 = 相对 EFI/ 的路径
+lite_match() {
+  local p="$1" x
+  for x in "${LITE_EXACTS[@]}"; do
+    [[ "$p" == "$x" ]] && return 0
+  done
+  for x in "${LITE_PREFIXES[@]}"; do
+    [[ "$p" == "$x"* ]] && return 0
+  done
+  return 1
+}
 
 die()  { print -u2 "错误: $*"; exit 2 }
 MOUNT_DEVS=()
@@ -115,6 +153,7 @@ detect_esp() {
 }
 
 # ---- 1. 确定要比的三个位置 ----
+load_lite
 if [[ $# -eq 3 && -d "$1" && -d "$2" && -d "$3" ]]; then
   A="$1"; B="$2"; C="$3"
   WORK=$(mktemp -d /tmp/efi-cmp.XXXXXX)
@@ -156,12 +195,30 @@ fi
 # 这样 U 盘开调试不报差异，内置盘若被误改仍然能报出来。
 norm_config() {
   local src="$1" dst="$2" mode="${3:-none}" base="${4:-}"
-  python3 - "$src" "$dst" "$mode" "$base" <<'PY'
+  # 精简清单里的 kext 目录前缀（用 | 连接），供 python 侧剔除对应的禁用条目
+  local lite_pre="" x
+  for x in "${LITE_PREFIXES[@]}"; do lite_pre="${lite_pre}${x}|"; done
+  python3 - "$src" "$dst" "$mode" "$base" "$lite_pre" <<'PY'
 import sys, plistlib
 src, dst, mode, base_cfg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+lite_pre = sys.argv[5] if len(sys.argv) > 5 else ''
 GUID = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
 with open(src, 'rb') as f:
     d = plistlib.load(f)
+
+# 精简清单内的 Kernel.Add 条目：仅当 Enabled=false 时剔除（两侧都不计）。
+# 哪天有人把它启用了，这里就不剔，比对会立刻报差异。
+_lite = [x for x in lite_pre.split('|') if x]
+_add = d.get('Kernel', {}).get('Add')
+if _lite and isinstance(_add, list):
+    _kept = []
+    for _e in _add:
+        _rel = 'OC/Kexts/' + str(_e.get('BundlePath', '')) + '/'
+        if any(_rel.startswith(_p) for _p in _lite) and not _e.get('Enabled'):
+            continue
+        _kept.append(_e)
+    if len(_kept) != len(_add):
+        d['Kernel']['Add'] = _kept
 g = d.setdefault('PlatformInfo', {}).setdefault('Generic', {})
 for k in ('SystemSerialNumber', 'MLB', 'SystemUUID'):
     if k in g:
@@ -273,6 +330,19 @@ build_manifest() {
     rm -f "$out.norm"
   fi
 
+  # 精简清单内的路径不计入比对（三侧统一豁免），只统计数量用于提示
+  local p h skipped=0
+  : > "$out.f"
+  while IFS=$'\t' read -r p h; do
+    if lite_match "$p"; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+    print -r -- "${p}"$'\t'"${h}" >> "$out.f"
+  done < "$raw"
+  LITE_N[$mode]=$skipped
+  mv "$out.f" "$raw"
+
   LC_ALL=C sort -t $'\t' -k 1,1 "$raw" > "$out"
   rm -f "$raw"
 }
@@ -290,6 +360,9 @@ print ""
 print "  仓库 : $A"
 print "  内置 : $B"
 print "  U 盘 : $C"
+if (( ${#LITE_EXACTS[@]} + ${#LITE_PREFIXES[@]} > 0 )); then
+  print "  精简 : esp-lite.txt 忽略 $(( ${#LITE_EXACTS[@]} + ${#LITE_PREFIXES[@]} )) 条路径（仓库 ${LITE_N[repo]-0} / 内置 ${LITE_N[int]-0} / U 盘 ${LITE_N[usb]-0} 个文件不计入比对）"
+fi
 
 # ---- 4. 合并三份清单 ----
 {
@@ -362,6 +435,7 @@ for i in {1..72}; do printf "-"; done; printf "\n"
 
 print ""
 print "口径: U 盘侧的排错开关（菜单 / Debug / boot-args / Quirks）与四个 DEBUG 引导文件属设计差异，已归一后再比。"
+print "      esp-lite.txt 内的路径只在仓库留档，不计入比对（其 Kernel.Add 条目须 Enabled=false 才豁免）。"
 if [[ $SMB_MISMATCH -eq 0 ]]; then
   print "三码: U 盘与内置盘一致（U 盘会以本机身份启动）"
 else
