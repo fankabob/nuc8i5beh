@@ -10,6 +10,15 @@
 #   - OC/config.plist: 先把四个 SMBIOS 字段归一（见下），再比语义哈希。
 #     三码在仓库与实机之间本来就不同（仓库是公开占位值，实机是正在用的身份），
 #     直接比字节会把这条预期差异一直报出来，掩盖真正的问题。
+#     U 盘侧另有一组“安装盘专用”开关，按设计允许不同，比对时同样归一:
+#       Misc.Boot.ShowPicker / Timeout / HideAuxiliary / PickerMode
+#       Misc.Debug.* 六个调试开关
+#       Kernel.Quirks.PanicNoKextDump / Booter.Quirks.EnableWriteUnprotector
+#       Kernel.Block[IOSkywalkFamily].Enabled / NVRAM boot-args
+#       四个引导文件（OC/OpenCore.efi、BOOT/BOOTx64.efi、
+#       OC/Drivers/OpenRuntime.efi、OC/Drivers/OpenCanopy.efi）
+#                                         U 盘可换 DEBUG 构建，哈希归一
+#     内置盘不享受这些豁免：仓库与内置盘必须逐字节一致。
 #   - 四个三码单独出一张对照表，用来确认 U 盘是否带了真机身份
 #   - 忽略 FAT32 上由 macOS 自动生成的元数据:
 #       ._* / .DS_Store / .Spotlight-V100 / .fseventsd / .Trashes
@@ -115,12 +124,15 @@ else
   [[ -d "$C" ]] || die "${USB_DEV}（${USB_MNT}）里没有 EFI 目录"
 fi
 
-# ---- 2. config.plist 三码归一 ----
+# ---- 2. config.plist 归一（三码 + U 盘专用开关） ----
+# mode=usb 时，把 U 盘的“安装盘专用”键对齐到仓库母版的值，而不是写死的 0。
+# 这样 U 盘开调试不报差异，内置盘若被误改仍然能报出来。
 norm_config() {
-  local src="$1" dst="$2"
-  python3 - "$src" "$dst" <<'PY'
+  local src="$1" dst="$2" mode="${3:-none}" base="${4:-}"
+  python3 - "$src" "$dst" "$mode" "$base" <<'PY'
 import sys, plistlib
-src, dst = sys.argv[1], sys.argv[2]
+src, dst, mode, base_cfg = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+GUID = '7C436110-AB2A-4BBB-A880-FE41995C9F82'
 with open(src, 'rb') as f:
     d = plistlib.load(f)
 g = d.setdefault('PlatformInfo', {}).setdefault('Generic', {})
@@ -129,6 +141,44 @@ for k in ('SystemSerialNumber', 'MLB', 'SystemUUID'):
         g[k] = 'PLACEHOLDER'
 if 'ROM' in g:
     g['ROM'] = b'\x00' * 6
+if mode == 'usb':
+    base = {}
+    if base_cfg:
+        try:
+            with open(base_cfg, 'rb') as f:
+                base = plistlib.load(f)
+        except Exception:
+            base = {}
+
+    misc = d.setdefault('Misc', {})
+    bmisc = base.get('Misc', {})
+    for k in ('ShowPicker', 'Timeout', 'HideAuxiliary', 'PickerMode'):
+        if k in bmisc.get('Boot', {}):
+            misc.setdefault('Boot', {})[k] = bmisc['Boot'][k]
+    for k in ('AppleDebug', 'ApplePanic', 'DisableWatchDog',
+              'DisplayDelay', 'DisplayLevel', 'Target'):
+        if k in bmisc.get('Debug', {}):
+            misc.setdefault('Debug', {})[k] = bmisc['Debug'][k]
+
+    ker = d.setdefault('Kernel', {})
+    bker = base.get('Kernel', {})
+    if 'PanicNoKextDump' in bker.get('Quirks', {}):
+        ker.setdefault('Quirks', {})['PanicNoKextDump'] = bker['Quirks']['PanicNoKextDump']
+    bmap = {x.get('Identifier'): x.get('Enabled') for x in bker.get('Block', [])}
+    for e in ker.get('Block', []):
+        i = e.get('Identifier')
+        if i in bmap:
+            e['Enabled'] = bmap[i]
+
+    boot = d.setdefault('Booter', {})
+    bboot = base.get('Booter', {})
+    if 'EnableWriteUnprotector' in bboot.get('Quirks', {}):
+        boot.setdefault('Quirks', {})['EnableWriteUnprotector'] = bboot['Quirks']['EnableWriteUnprotector']
+
+    nv = d.setdefault('NVRAM', {}).setdefault('Add', {})
+    bnv = base.get('NVRAM', {}).get('Add', {})
+    if 'boot-args' in bnv.get(GUID, {}):
+        nv.setdefault(GUID, {})['boot-args'] = bnv[GUID]['boot-args']
 with open(dst, 'wb') as f:
     plistlib.dump(d, f, fmt=plistlib.FMT_XML, sort_keys=True)
 PY
@@ -136,15 +186,35 @@ PY
 
 # ---- 3. 生成清单（路径 + sha256） ----
 build_manifest() {
-  local root="$1" out="$2"
+  local root="$1" out="$2" mode="${3:-none}" base="${4:-}"
   if [[ ! -d "$root" ]]; then
     : > "$out"
     return 0
   fi
 
   local raw="$out.raw"
+
+  # U 盘侧四个引导文件允许是 DEBUG 构建：把它们的哈希替换成“仓库母版”的哈希。
+  # 这样 U 盘 DEBUG 不报差异，而内置盘若混入 DEBUG 文件仍然会报。
+  local b_oc="" b_boot="" b_rt="" b_cn="" b_root=""
+  if [[ "$mode" == "usb" && -n "$base" ]]; then
+    b_root="${base%/OC/config.plist}"
+    if [[ -f "$b_root/OC/OpenCore.efi" ]]; then
+      b_oc="$(shasum -a 256 "$b_root/OC/OpenCore.efi" | cut -d' ' -f1)"
+    fi
+    if [[ -f "$b_root/BOOT/BOOTx64.efi" ]]; then
+      b_boot="$(shasum -a 256 "$b_root/BOOT/BOOTx64.efi" | cut -d' ' -f1)"
+    fi
+    if [[ -f "$b_root/OC/Drivers/OpenRuntime.efi" ]]; then
+      b_rt="$(shasum -a 256 "$b_root/OC/Drivers/OpenRuntime.efi" | cut -d' ' -f1)"
+    fi
+    if [[ -f "$b_root/OC/Drivers/OpenCanopy.efi" ]]; then
+      b_cn="$(shasum -a 256 "$b_root/OC/Drivers/OpenCanopy.efi" | cut -d' ' -f1)"
+    fi
+  fi
+
   ( cd "$root" && find . -type f ! -path './OC/config.plist' -exec shasum -a 256 {} + ) 2>/dev/null \
-    | awk '
+    | awk -v mode="$mode" -v h_oc="$b_oc" -v h_boot="$b_boot" -v h_rt="$b_rt" -v h_cn="$b_cn" '
         {
           h = $1
           sub(/^[0-9a-f]+  \.\//, "")
@@ -155,11 +225,17 @@ build_manifest() {
           if (p ~ /^\.fseventsd\//)      next
           if (p ~ /^\.Trashes\//)        next
           if (p ~ /(^|\/)config\.plist\.bak\./) next
+          if (mode == "usb") {
+            if (p == "OC/OpenCore.efi" && h_oc != "")           h = h_oc
+            else if (p == "BOOT/BOOTx64.efi" && h_boot != "")   h = h_boot
+            else if (p == "OC/Drivers/OpenRuntime.efi" && h_rt != "") h = h_rt
+            else if (p == "OC/Drivers/OpenCanopy.efi" && h_cn != "")  h = h_cn
+          }
           print p "\t" h
         }' > "$raw"
 
   if [[ -f "$root/OC/config.plist" ]]; then
-    if norm_config "$root/OC/config.plist" "$out.norm" 2>/dev/null; then
+    if norm_config "$root/OC/config.plist" "$out.norm" "$mode" "$base" 2>/dev/null; then
       printf 'OC/config.plist(除三码)\t%s\n' \
         "$(shasum -a 256 "$out.norm" | cut -d' ' -f1)" >> "$raw"
     else
@@ -175,9 +251,9 @@ build_manifest() {
 }
 
 MA="$WORK/a.tsv"; MB="$WORK/b.tsv"; MC="$WORK/c.tsv"
-build_manifest "$A" "$MA"
-build_manifest "$B" "$MB"
-build_manifest "$C" "$MC"
+build_manifest "$A" "$MA" repo "$A/OC/config.plist"
+build_manifest "$B" "$MB" int  "$A/OC/config.plist"
+build_manifest "$C" "$MC" usb  "$A/OC/config.plist"
 
 [[ -s "$MA" ]] || die "仓库 EFI 为空: $A"
 [[ -s "$MB" ]] || die "内置盘 EFI 为空: $B"
@@ -258,6 +334,7 @@ done
 for i in {1..72}; do printf "-"; done; printf "\n"
 
 print ""
+print "口径: U 盘侧的排错开关（菜单 / Debug / boot-args / Quirks）与四个 DEBUG 引导文件属设计差异，已归一后再比。"
 if [[ $SMB_MISMATCH -eq 0 ]]; then
   print "三码: U 盘与内置盘一致（U 盘会以本机身份启动）"
 else
