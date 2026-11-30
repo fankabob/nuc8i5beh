@@ -317,10 +317,11 @@ if mode == 'on':
     raw = nv.get(GUID, {}).get('boot-args', b'')
     old = raw.decode('utf-8', 'ignore') if isinstance(raw, bytes) else str(raw)
     parts = old.split()
-    for f in ('-v', 'keepsyms=1'):
-        if f not in parts:
-            parts.append(f)
-    new = ' '.join(parts).strip()
+    # 调试开关统一排在最前（-v keepsyms=1 igfxonln=1），与上游仓库写法一致。
+    # 内核按 token 扫描 boot-args，顺序不影响行为，这里只是为了可读与 diff 稳定。
+    dbg = ['-v', 'keepsyms=1']
+    rest = [p for p in parts if p not in dbg]
+    new = ' '.join(dbg + rest).strip()
     if old != new:
         changes.append(f"NVRAM.boot-args: {old!r} -> {new!r}")
         nv.setdefault(GUID, {})['boot-args'] = new.encode()
