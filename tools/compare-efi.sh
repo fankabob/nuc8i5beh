@@ -2,8 +2,14 @@
 # compare-efi.sh — 三处 EFI 一致性比对（git 仓库 / 内置盘 ESP / U 盘 ESP）
 #
 # 用法:
-#   sudo ./tools/compare-efi.sh                  # 自动挂载 disk0s1 与 disk6s1
+#   sudo ./tools/compare-efi.sh                  # 自动识别内置盘与 U 盘的 ESP
 #   ./tools/compare-efi.sh DIR_A DIR_B DIR_C     # 直接比对三个目录（不需要 root）
+#
+# 盘号不写死：插拔/重启后 disk 编号会变（同一天里 U 盘从 disk6s1 变成 disk2s1，
+# 而 disk6s1 后来变成了系统挂载的 PKITrustStore 磁盘映像）。未指定时按
+# 「internal / external 物理盘上的 EFI 分区」自动识别，并校验里面真有
+# EFI/OC/config.plist，避免认错卷又报“没有 EFI 目录”。
+# 手动指定: INTERNAL_DEV=disk0s1 USB_DEV=disk2s1 sudo -E ./tools/compare-efi.sh
 #
 # 判定口径:
 #   - 普通文件: 按 sha256 逐字节比较，不比时间戳 / 权限 / 所有权
@@ -29,8 +35,8 @@ set -euo pipefail
 
 REPO_DIR="${0:A:h:h}"
 DEFAULT_REPO="$REPO_DIR/EFI"
-INTERNAL_DEV="${INTERNAL_DEV:-disk0s1}"
-USB_DEV="${USB_DEV:-disk6s1}"
+INTERNAL_DEV="${INTERNAL_DEV-}"
+USB_DEV="${USB_DEV-}"
 SMB_KEYS=(SystemSerialNumber MLB SystemUUID ROM)
 
 die()  { print -u2 "错误: $*"; exit 2 }
@@ -97,6 +103,17 @@ mount_esp() {
   REPLY="$mp"
 }
 
+# 自动识别 ESP：$1 = internal | external，取该物理盘上 TYPE/NAME 都是 EFI 的分区。
+# 只在没有显式指定设备时用；识别失败由调用方报错并提示手动指定。
+detect_esp() {
+  local scope="$1" d cand
+  for d in $(diskutil list | awk -v s="($scope, physical)" 'index($0, s) {gsub("/dev/", "", $1); print $1}'); do
+    cand=$(diskutil list "/dev/$d" 2>/dev/null | awk '$2 == "EFI" && $3 == "EFI" {print $NF; exit}')
+    if [[ -n "$cand" ]]; then print -r -- "$cand"; return 0; fi
+  done
+  return 1
+}
+
 # ---- 1. 确定要比的三个位置 ----
 if [[ $# -eq 3 && -d "$1" && -d "$2" && -d "$3" ]]; then
   A="$1"; B="$2"; C="$3"
@@ -112,6 +129,15 @@ else
   mkdir -p "$WORK/int" "$WORK/usb"
 
   print "挂载分区…"
+  if [[ -z "$INTERNAL_DEV" ]]; then
+    INTERNAL_DEV=$(detect_esp internal) || die "找不到内置盘的 EFI 分区，请指定: INTERNAL_DEV=diskXs1 sudo -E ${0:t}"
+    print "  内置盘 ESP: ${INTERNAL_DEV}"
+  fi
+  if [[ -z "$USB_DEV" ]]; then
+    USB_DEV=$(detect_esp external) || die "找不到外接盘（U 盘）的 EFI 分区，插好 U 盘或指定: USB_DEV=diskXs1 sudo -E ${0:t}"
+    print "  U 盘 ESP: ${USB_DEV}"
+  fi
+
   mount_esp "$INTERNAL_DEV" "$WORK/int" || die "挂载 $INTERNAL_DEV 失败"
   INT_MNT="$REPLY"
   mount_esp "$USB_DEV" "$WORK/usb" || die "挂载 $USB_DEV 失败"
@@ -120,8 +146,9 @@ else
   B="$INT_MNT/EFI"
   C="$USB_MNT/EFI"
 
-  [[ -d "$B" ]] || die "${INTERNAL_DEV}（${INT_MNT}）里没有 EFI 目录"
-  [[ -d "$C" ]] || die "${USB_DEV}（${USB_MNT}）里没有 EFI 目录"
+  # 认错卷（例如 disk6s1 其实是 PKITrustStore 磁盘映像）在这里拦下，别等报“没有 EFI 目录”
+  [[ -f "$B/OC/config.plist" ]] || die "${INTERNAL_DEV}（${INT_MNT}）不是 EFI 系统分区：没有 EFI/OC/config.plist"
+  [[ -f "$C/OC/config.plist" ]] || die "${USB_DEV}（${USB_MNT}）不是 EFI 系统分区：没有 EFI/OC/config.plist"
 fi
 
 # ---- 2. config.plist 归一（三码 + U 盘专用开关） ----
