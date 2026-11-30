@@ -5,6 +5,10 @@
 # 仓库里的 EFI/OC/config.plist 四个字段必须等于官方占位值。
 # 真机身份只应存在于 ESP 分区，由 tools/sync-to-efi.sh 在同步时注入。
 #
+# 两条约束：
+#   1. 不落盘 —— 暂存区内容经管道交给 plutil 读取，不写任何临时文件
+#   2. 不回显 —— 校验失败只报长度与首尾各 4 位，不打印完整真码
+#
 # 安装: git config core.hooksPath .githooks
 # 绕过: git commit --no-verify   （不建议，历史一旦写进去很难清干净）
 
@@ -16,23 +20,39 @@ PLACE_UUID="00000000-0000-0000-0000-000000000000"
 PLACE_ROM="ESIzRFVm"          # 11 22 33 44 55 66
 
 CFG="EFI/OC/config.plist"
-TMPFILE=""
 
-if [ -n "${OC_HOOK_FILE:-}" ]; then
-  FILE="$OC_HOOK_FILE"                     # 自测用：直接指定文件
-else
+# 自测用：OC_HOOK_FILE 直接指定文件；否则读暂存区（不是工作区）
+if [ -z "${OC_HOOK_FILE:-}" ]; then
   git diff --cached --name-only --diff-filter=ACM | grep -qx "$CFG" || exit 0
-  TMPFILE="$(mktemp /tmp/oc-hook.XXXXXX)"
-  git show ":$CFG" > "$TMPFILE" || exit 0   # 文件被删除等情况，不拦
-  FILE="$TMPFILE"
 fi
+
+read_val() {
+  if [ -n "${OC_HOOK_FILE:-}" ]; then
+    plutil -extract "PlatformInfo.Generic.$1" raw -o - "$OC_HOOK_FILE" 2>/dev/null || true
+  else
+    git show ":$CFG" 2>/dev/null \
+      | plutil -extract "PlatformInfo.Generic.$1" raw -o - - 2>/dev/null || true
+  fi
+}
+
+mask() {
+  local v="$1"
+  local n=${#v}
+  if [ "$n" -eq 0 ]; then
+    printf '空'
+  elif [ "$n" -gt 10 ]; then
+    printf '%s…%s (长度 %d)' "${v:0:4}" "${v: -4}" "$n"
+  else
+    printf '(长度 %d)' "$n"
+  fi
+}
 
 fail=0
 chk() {
   local v
-  v=$(plutil -extract "PlatformInfo.Generic.$1" raw -o - "$FILE" 2>/dev/null || true)
+  v=$(read_val "$1")
   if [ "$v" != "$2" ]; then
-    printf '  ✗ %-20s = %s\n' "$1" "${v:-空}" >&2
+    printf '  ✗ %-20s %s\n' "$1" "$(mask "$v")" >&2
     printf '    应为占位值: %s\n' "$2" >&2
     fail=1
   fi
@@ -42,8 +62,6 @@ chk SystemSerialNumber "$PLACE_SERIAL"
 chk MLB                "$PLACE_MLB"
 chk SystemUUID         "$PLACE_UUID"
 chk ROM                "$PLACE_ROM"
-
-[ -n "$TMPFILE" ] && rm -f "$TMPFILE"
 
 if [ "$fail" -ne 0 ]; then
   cat >&2 <<'EOF'
