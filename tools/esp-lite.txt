@@ -13,8 +13,10 @@
 #      一旦有人把它启用，比对会立刻报差异 —— 避免「启用了却不存在」被藏起来。
 #   3. 同步脚本会在推送后按本清单剪枝，所以跑一次 sync 也不会让分区重新变胖。
 #
-# 不要往这里加 IOSkywalkFamily / IO80211FamilyLegacy：那是本机 BCM4360
-# （pci14e4,43a0）恢复 Wi-Fi 的唯一依赖，必须留在分区上。
+# 不要往这里加 IOSkywalkFamily / IO80211FamilyLegacy / AirportBrcmFixup：
+# 前两个是本机 BCM4360（pci14e4,43a0）恢复 Wi-Fi 的唯一依赖；AirportBrcmFixup
+# 承载 brcmfx-country=#a —— 不加它 boot-args 里的国家代码就是空转。
+# 三者都必须留在分区上。
 
 # ---- OpenCore 完全不读的文档与备用配置 ----
 # 备用配置内含上游（itxh, 2024-10-22）的旧三码，本就不该出现在引导分区。
@@ -25,10 +27,8 @@ OC/config-双系统-intel网卡.plist
 OC/config.plist.bak.*
 
 # ---- 本机无对应硬件 / 原生免驱，全部 Enabled=false 的空转包 ----
-# AirportBrcmFixup : 走 legacy 三件套时不需要，博通卡不需要这层修正
 # BlueToolFixup    : 蓝牙是原厂 BCM20702，原生免驱
 # RealtekCardReader(Friend) : NUC8i5BEH 没有这颗读卡器
-OC/Kexts/AirportBrcmFixup.kext/*
 OC/Kexts/BlueToolFixup.kext/*
 OC/Kexts/RealtekCardReader.kext/*
 OC/Kexts/RealtekCardReaderFriend.kext/*
