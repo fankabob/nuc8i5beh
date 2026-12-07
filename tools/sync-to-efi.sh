@@ -231,6 +231,54 @@ make_backup() {
 
 # ---------------------------------------------------------------- 同步 config.plist
 
+# 把行首缩进统一成仓库风格：4 空格、顶层 <dict> 从 1 级开始。
+# 起因：plutil -replace（注入三码）和 plistlib.dump（剔除精简条目）都会整份
+# 重写文件，而这两者只能用 Tab 缩进 —— plistlib 的 XML writer 里缩进是硬编码
+# 的 '\t'，没有参数可调。此外 plutil 输出的顶层 <dict> 是 0 级，比仓库浅一层。
+# 两者叠加的结果：语义完全等价，但文本 diff 报几千行，把真实改动埋掉。
+normalize_indent() {
+  python3 - "$1" <<'PY'
+import sys, re
+p = sys.argv[1]
+lines = open(p, encoding='utf-8').read().split('\n')
+
+def ind(l):
+    return len(l) - len(l.lstrip(' '))
+
+# 1) Tab 展开成 4 空格（plistlib 每级一个 \t）
+steps = []
+if any('\t' in l for l in lines):
+    lines = [re.sub(r'^\t+', lambda m: '    ' * len(m.group(0)), l) for l in lines]
+    steps.append('Tab -> 4 空格')
+
+# 2) plutil 的顶层 <dict> 是 0 级，整体右移一层，与仓库对齐
+top = next((ind(l) for l in lines if l.strip() == '<dict>'), None)
+if top == 0:
+    out = []
+    for l in lines:
+        s = l.strip()
+        if (not s or s.startswith('<?xml') or s.startswith('<!DOCTYPE')
+                or s.startswith('<plist') or s == '</plist>'):
+            out.append(l)
+        else:
+            out.append('    ' + l)
+    lines = out
+    steps.append('顶层 dict 对齐到 1 级')
+
+# 3) 短的 <data> 被 plutil 拆成三行，仓库是单行，合并回去（含空 data）
+s = '\n'.join(lines)
+merged = re.sub(r'<data>\n[ \t]*([^\n]*?)\n[ \t]*</data>', r'<data>\1</data>', s)
+merged = re.sub(r'<data>\n[ \t]*</data>', '<data></data>', merged)
+if merged != s:
+    lines = merged.split('\n')
+    steps.append('短 <data> 合并为单行')
+
+if steps:
+    open(p, 'w', encoding='utf-8').write('\n'.join(lines))
+    print("    缩进: %s（统一为仓库风格）" % '，'.join(steps))
+PY
+}
+
 # 精简清单内的 kext 文件不推送，所以分区 config 里对应的条目也不能留 ——
 # 留着就是悬空引用，OpenCore 会为它打 warning（DEBUG 日志里很容易被误读成故障）。
 # 只剔 Enabled=false 的；若有人把清单内的 kext 启用了，保留条目但大声告警。
@@ -298,6 +346,7 @@ sync_config() {
   echo "  复核: 四个字段已确认等于分区值 ✓"
 
   prune_config_lite "$tmp"
+  normalize_indent "$tmp"
 
   # 展示除三码外还有哪些差异会被带过去
   local extra
@@ -313,6 +362,9 @@ sync_config() {
   cp "$tmp" "$dst" || die "写入目标 config.plist 失败"
   sync
   echo "  已写入 $dst"
+  if grep -q "$(printf '\t')" "$dst" 2>/dev/null; then
+    echo "  警告: 写入后仍存在 Tab 缩进，请检查 normalize_indent"
+  fi
 }
 
 # ---------------------------------------------------------------- 同步目录
