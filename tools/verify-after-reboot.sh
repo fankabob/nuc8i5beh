@@ -30,6 +30,14 @@
 #   （BlueToolFixup 升到 2.7.2 但 config 里 Enabled=false，不加载，故不列入核查。）
 #   重启后实测（2026-10-11 13:46）: 13 个第三方 kext 全部加载，版本全部为上面新值 ✓
 #
+# 条件核查（2026-12-07）: 无线开关脚本 tools/wifi-toggle.sh 上线后，config 里
+#   AirportBrcmFixup 等 4 个 kext 的 Enabled 会随「无线开/关」切换。本脚本原先
+#   无条件要求 AirportBrcmFixup 已加载 2.2.1，关无线后每次重启必误报 1 个 ✗。
+#   现改为：先读 EFI 分区 config 中该 kext 的 Enabled，再决定「期望加载」还是
+#   「期望不加载」；并新增【3b】核对 boot-args / csr-active-config 是否与开关状态相符。
+#   （分区未挂载时读不到 Enabled —— 常见，ESP 默认不自动挂载 —— 此时改用运行时
+#     csr-active-config 反推开关状态；两者都读不到才退回老的「期望加载」语义。）
+#
 # 本脚本只读，不修改任何文件。
 # 用法: tools/verify-after-reboot.sh
 #
@@ -43,9 +51,43 @@ BAD=0
 line_of() { kmutil showloaded 2>/dev/null | grep -i "$1" | head -1; }
 ver_of()  { printf '%s' "$1" | sed -n 's/.*(\([0-9][0-9.]*\)).*/\1/p'; }
 
-chk() {  # $1=显示名  $2=grep 关键词  $3=期望版本（可空）
-  local l v
+# 从 EFI 分区的 XML config 里取某个 kext 的 Enabled 值（不走 plutil：逐条 fork 太慢）
+# 输出 true / false / ?（? = 分区未挂载或找不到该 BundlePath）
+# 依据: Kernel/Add 条目里 BundlePath 之后紧跟 Comment、Enabled（ProperTree 的字母序）
+kext_flag() {  # $1 = BundlePath 关键字（不带 .kext 也行）
+  [ -f "$CFG" ] || { echo '?'; return; }
+  awk -v kw="$1" '
+    $0 ~ ("<string>" kw "(\\.kext)?</string>") { f = 1; next }
+    f && /<key>Enabled<\/key>/ {
+      getline n
+      if (n ~ /<true\/>/) print "true"; else print "false"
+      exit
+    }
+  ' "$CFG" 2>/dev/null
+}
+
+# 运行时 SIP 状态（nvram 不需要 root）：输出 8 位小写 hex，如 00000000 / 03080000
+csr_bytes() {
+  nvram csr-active-config 2>/dev/null \
+    | grep -o '%[0-9A-Fa-f][0-9A-Fa-f]' | tr -d '%' | tr 'A-F' 'a-f' | tr -d '\n'
+}
+
+chk() {  # $1=显示名  $2=grep 关键词  $3=期望版本（可空）  $4=期望加载 true|false（默认 true）
+  local l v want
+  want="${4:-true}"
   l="$(line_of "$2")"
+
+  if [ "$want" = "false" ]; then          # 期望「不该加载」（config 里 Enabled=false）
+    if [ -z "$l" ]; then
+      printf '  %-16s %-12s %s\n' "$1" "未加载" "✓ 已按 config 禁用"
+      OK=$((OK + 1))
+    else
+      printf '  %-16s %-12s %s\n' "$1" "$(ver_of "$l")" "✗ 本应禁用却已加载"
+      BAD=$((BAD + 1))
+    fi
+    return
+  fi
+
   if [ -z "$l" ]; then
     printf '  %-16s %-12s %s\n' "$1" "未加载" "✗"
     BAD=$((BAD + 1)); return
@@ -134,18 +176,79 @@ echo "  （这两项重启前就是 1，属既有正常状态，非本次变化�
 # ---------------------------------------------------------------- 其余 kext
 
 echo
-echo "【3】其余第三方 kext（应全部加载）"
+echo "【3】其余第三方 kext（按 config 的 Enabled 核查）"
+ba="$(sysctl -n kern.bootargs 2>/dev/null)"
+csr="$(csr_bytes)"
+wifi_add="$(kext_flag "AirportBrcmFixup")"
+
+# 分区没挂载时读不到 Enabled —— 退回用运行时 csr 反推开关状态（0x0=关 / 0x803=开），
+# 否则关着无线的机器会被误报成「AirportBrcmFixup 未加载 ✗」。
+wifi_src="config"
+if [ "$wifi_add" != "true" ] && [ "$wifi_add" != "false" ]; then
+  wifi_src="csr"
+  case "$csr" in
+    00000000) wifi_add="false" ;;
+    03080000) wifi_add="true" ;;
+    *)        wifi_add="true"; wifi_src="fallback" ;;  # 全读不到，按「应加载」老语义
+  esac
+fi
+
 chk "NVMeFix"      "NVMeFix"      "1.1.3"
 chk "VirtualSMC"   "VirtualSMC"   "1.3.8"
 chk "SMCProcessor" "SMCProcessor" "1.3.8"
 chk "SMCSuperIO"   "SMCSuperIO"   "1.3.8"
 chk "WhateverGreen" "WhateverGreen" "1.7.1"
 chk "AppleALC"     "AppleALC"     "1.9.8"
-chk "AirportBrcmFixup" "AirportBrcmFixup" "2.2.1"
+chk "AirportBrcmFixup" "AirportBrcmFixup" "2.2.1" "$wifi_add"
 chk "AMFIPass"     "AMFIPass"     "1.4.1"
 chk "FeatureUnlock" "FeatureUnlock" "1.1.8"
 chk "IntelMausi"   "IntelMausi"   "1.0.8"
 chk "RestrictEvents" "RestrictEvents" "1.1.6"
+
+# ---------------------------------------------------------------- 无线开关
+# 依据 tools/wifi-toggle.sh 定义的两种形态：
+#   开: 4 kext Enabled=true + boot-args 含 brcmfx-country=#a + csr 0x803
+#   关: 4 kext Enabled=false + boot-args 只剩 igfxonln=1 + csr 0x0
+
+echo
+echo "【3b】无线开关（tools/wifi-toggle.sh）形态一致性"
+case "$wifi_add" in
+  true)  wifi="on";  want_csr="03080000"; want_csr_txt="0x803（SIP 部分关闭）" ;;
+  *)     wifi="off"; want_csr="00000000"; want_csr_txt="0x0（SIP 全开）" ;;
+esac
+
+case "$wifi" in
+  on)  printf '  %-18s %s\n' "无线开关" "开 —— AirportBrcmFixup 应为启用" ;;
+  off) printf '  %-18s %s\n' "无线开关" "关 —— AirportBrcmFixup 应为禁用" ;;
+esac
+case "$wifi_src" in
+  config)   printf '  %-18s %s\n' "判定依据" "EFI 分区 config 的 Enabled" ;;
+  csr)      printf '  %-18s %s\n' "判定依据" "运行时 csr（分区未挂载，反推）" ;;
+  fallback) printf '  %-18s %s\n' "判定依据" "都读不到，按「应加载」处理" ;;
+esac
+printf '  %-18s %s\n' "boot-args" "${ba:-（空）}"
+printf '  %-18s %s\n' "csr-active-config" "${csr:-未设置}"
+
+if [ "$wifi" = "on" ]; then
+  case "$ba" in
+    *brcmfx-country=#a*) echo "  boot-args 含 brcmfx-country=#a        ✓"; OK=$((OK + 1)) ;;
+    *) echo "  boot-args 缺 brcmfx-country=#a        ✗ 无线开时应带此参数"; BAD=$((BAD + 1)) ;;
+  esac
+else
+  case "$ba" in
+    *brcmfx-country*|*revpatch=sbvmm*)
+      echo "  boot-args 仍带无线参数                 ✗ 无线关时应清掉"; BAD=$((BAD + 1)) ;;
+    *) echo "  boot-args 已无 wireless 参数            ✓"; OK=$((OK + 1)) ;;
+  esac
+fi
+
+if [ -n "$csr" ] && [ "$csr" = "$want_csr" ]; then
+  echo "  csr-active-config 符合预期 $want_csr_txt  ✓"
+  OK=$((OK + 1))
+else
+  echo "  csr-active-config 为 ${csr:-未设置}，期望 $want_csr_txt  ✗"
+  BAD=$((BAD + 1))
+fi
 
 # ---------------------------------------------------------------- NVMe
 
